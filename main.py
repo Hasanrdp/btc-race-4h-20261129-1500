@@ -1,41 +1,32 @@
-"""Anchor + Pace: a cbBTC scalp-race bot for make.fun btc-race-4h-20261129-1500.
+"""CutLoss v2 BTC scalp bot for make.fun btc-race-4h-20261129-1500.
 
-Strategy, in plain terms
-------------------------
-1. ANCHOR. Buy with all cash on the first scored bar and hold. On the
-   published 24-hour dev window a buy-and-hold earns about +$6.39 after
-   every fee, while every active 1-minute scalper the kit ships (EMA cross,
-   RSI/Bollinger, ADX momentum) loses $40-$90 there: at 1-minute scale the
-   market is a near random walk (1-minute return stdev ~5.7 bps) and a full
-   round trip costs ~15 bps on a $120 trade, ~44 bps on a $1,000 trade, so
-   frequent trading only pays the costs. The anchor captures the drift and
-   is the whole profit engine.
+A two-tier dip-buying bot trading Coinbase Wrapped BTC (cbBTC) against USDC
+on 1-minute bars, speaking the agent-fun/bars-replay/v1 protocol: the harness
+sends one hello, then one batch per closed bar, and this bot answers every
+batch with its orders. Each order fills at the next bar's open, one bar later.
 
-2. PACE. The race only ranks bots that made at least 20 trades, so the bot
-   banks the count up front, cheaply, in the first 220 bars: fourteen small
-   sell-then-buy-back pairs of $120 each (28 trades plus the anchor buy).
-   A pair sells $120 on a small rip (>= 10 bps above the trailing 10-bar
-   low) or, at the latest, 8 bars after the previous churn trade, and buys
-   the cash back on a small dip (>= 10 bps below the sell fill) or, at the
-   latest, 6 bars later. Small size keeps the price impact near 2 bps a
-   side, so a pair costs about $0.18; fourteen pairs cost about $2.70 on
-   the dev window, leaving a net of about +$3.40 there. After the fourteenth
-   pair the bot just holds.
+Strategy (CutLoss v2, backtested on the kit's 1,440-bar dev window):
 
-3. CUTLOSS. If equity ever falls more than 4% below its running peak the
-   bot flattens everything and stops trading for the rest of the window.
-   The dev window's worst drawdown for a holder is ~2.3%, so this only
-   fires in a real crash. No shorts, no leverage, no martingale, no
-   re-buying into a falling market.
+* Swing leg -- the profit engine. Buy the full cash balance when the close
+  dips at least 1.0% below the trailing-180-bar high and bounces (close above
+  the close five bars ago). Exit on take-profit +1.5%, a wide stop-loss -2.0%
+  (a tight stop is fatal here: it stops the dip-buy out in the drop just
+  before the rally), or a trailing stop 0.4% below the peak once the trade
+  is +0.8%. A 1% dip is rare, so this leg fires only a few times per window,
+  but it rides the recovery that follows a real dip.
+* Scalp leg -- the trade-count engine. Buy $100 (the minimum notional) when
+  the close dips at least 0.02% below the trailing-30-bar high and bounces.
+  This market's 1-minute moves are tiny (mean |bar move| ~0.02%), so the
+  threshold is small on purpose. Exit on take-profit +0.5%, stop-loss -0.3%,
+  a trailing stop 0.15% below the peak once +0.3%, or a 15-bar max hold.
+  The scalp leg trades often enough to clear the race's 20-trade bar; each
+  scalp is small, so its losses stay small while the swing leg carries PnL.
 
-Determinism: only integer arithmetic on bar data (closes, fills, account).
-No wall clock, no network, no files, no randomness. Two runs on the same
-bars produce the same orders byte for byte.
-
-Backtest (exact harness fill math, integer replication of the kit engine):
-  dev window (1,440 bars): net PnL +$3.40, 29 trades, max drawdown 2.32%
-  (buy-and-hold alone: +$6.39, 1 trade). Every 240-bar slice of the dev
-  window banks 29 trades, so the 20-trade race bar is met with margin.
+Shared rules: at most 3 attempts per dip event (an event ends when the price
+recovers above the scalp dip threshold); no new buys after bar 1200; if still
+holding at bar 1380 and underwater, flatten. A swing signal overrides a scalp
+position (sell the scalp, buy the swing on the next bar). Deterministic: no
+randomness, no wall clock, no files, no network -- same bars, same orders.
 """
 
 import os
@@ -45,163 +36,210 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ven
 import makefun_bars
 
 SYMBOL = "CBBTC"
+QUOTE_PER_USDC = 1_000_000
+PRICE_SCALE = 100_000  # raw close / 1e5 = price in USDC
 
-# --- tunables (all in integer quote units / basis points) -------------------
-CHUNK_USDC = 120                      # size of one churn trade, in USDC
-CHUNK = CHUNK_USDC * 1_000_000        # ... in quote units (micro-USDC)
-MIN_NOTIONAL = 100_000_000            # $100: the harness minimum per order
-CHURN_CASH_MIN = 110_000_000          # cash that proves a churn sell filled
-PAIRS_TARGET = 14                     # 14 pairs = 28 churn trades + anchor
-PACE_END_BAR = 220                    # stop pacing after this scored bar
-SELL_EVERY_BARS = 8                   # sell a chunk at the latest this often
-BUYBACK_EVERY_BARS = 6                # buy the cash back at the latest this often
-DIP_BPS = 10                          # buy back once this far below the sell fill
-RIP_BPS = 10                          # sell once this far above the trailing low
-TRAIL_BARS = 10                       # trailing window for the rip reference
-STOP_BPS = 400                        # flatten everything past a 4% drawdown
-MAX_SLIPPAGE_BPS = 100                # 1%: far above the largest 1-min gap seen
-QTY_SCALE = 8                         # CBBTC qty scale (from hello)
-PRICE_SCALE = 5                       # CBBTC price scale (from hello)
-QUOTE_SCALE = 6                       # USDC quote scale (from hello)
+# --- scalp leg (trade count): small size, tight exits, fast turnover ---
+SCALP_WINDOW = 30
+SCALP_DIP = 0.0002      # 0.02% below the trailing-30-bar high
+SCALP_SIZE = 100 * QUOTE_PER_USDC
+SCALP_TP = 0.005        # +0.5%
+SCALP_SL = 0.003        # -0.3%
+SCALP_ARM = 0.003       # trailing stop arms at +0.3%
+SCALP_TRAIL = 0.0015    # ... then trails 0.15% below the peak
+SCALP_MAX_HOLD = 15     # bars
+
+# --- swing leg (profit): full size, wide stop, rides the recovery ---
+SWING_WINDOW = 180
+SWING_DIP = 0.01         # 1.0% below the trailing-180-bar high
+SWING_TP = 0.015         # +1.5%
+SWING_SL = 0.02          # -2.0% (wide disaster stop only)
+SWING_ARM = 0.008        # trailing stop arms at +0.8%
+SWING_TRAIL = 0.004      # ... then trails 0.4% below the peak
+
+MAX_ATTEMPTS = 3         # per dip event
+NO_BUY_AFTER = 1200      # bar index; no new buys from here on
+FLATTEN_BAR = 1380       # flatten an underwater position from here on
+MAX_SLIPPAGE_BPS = 500   # 5%: generous, the market moves ~0.02%/bar
 
 
-def qty_for_usd(usd_units, price):
-    """Qty worth about usd_units at price, with a +2% buffer so the value
-    still clears the $100 minimum after integer truncation."""
-    qty = usd_units * 10 ** (QTY_SCALE + PRICE_SCALE) // (price * 10 ** QUOTE_SCALE)
-    return qty * 102 // 100
+class CutLossBot:
+    """Two-tier CutLoss v2 dip buyer. One instance lives for the whole run."""
 
-
-class Bot:
     def __init__(self):
-        self.closes = []              # closes seen, price-scale ints
-        self.pairs_done = 0
-        self.sell_fill_price = 0      # fill price of the open churn sell
-        self.sell_bar = -10 ** 9      # scored bar of that fill
-        self.last_churn_bar = -10 ** 9
-        self.peak_equity = 0
-        self.stopped = False
-        self.churn_sell_ids = set()   # client ids of churn sells not yet filled
-        self.churn_buy_ids = set()    # client ids of churn buybacks not yet filled
+        self.closes = []        # close in USDC, one per batch, oldest first
+        self.in_position = False
+        self.tier = None        # "scalp" or "swing" for the open position
+        self.entry = None       # effective price paid (USDC), fees included
+        self.peak = None        # highest close seen while holding
+        self.bars_held = 0
+        self.pending_tier = None  # tier of the buy order just sent
+        self.event_active = False
+        self.attempts = 0
 
-    def scored_bar(self, state):
-        """Scored-bar index: warm-up batches do not count."""
-        return state.seq - state.warmup_bars
+    def _trailing_high(self, window):
+        """Highest close of the `window` bars before the current one."""
+        if len(self.closes) <= window:
+            return None
+        return max(self.closes[-window - 1:-1])
 
-    def on_hello(self, state):
-        self.peak_equity = state.equity
+    def _bounce(self):
+        """True when the current close is above the close five bars ago."""
+        if len(self.closes) < 6:
+            return False
+        return self.closes[-1] > self.closes[-6]
+
+    def _scalp_signal(self):
+        """Small dip below the trailing-30-bar high plus a bounce."""
+        high = self._trailing_high(SCALP_WINDOW)
+        if high is None:
+            return False
+        return self.closes[-1] <= high * (1 - SCALP_DIP) and self._bounce()
+
+    def _swing_signal(self):
+        """Large dip below the trailing-180-bar high plus a bounce."""
+        high = self._trailing_high(SWING_WINDOW)
+        if high is None:
+            return False
+        return self.closes[-1] <= high * (1 - SWING_DIP) and self._bounce()
+
+    def _in_dip(self):
+        """True while the price sits below the scalp dip threshold.
+
+        A dip event lasts from the first bar the price dips below the
+        trailing-30-bar high until it recovers above that threshold; the
+        attempt count lives and dies with the event.
+        """
+        high = self._trailing_high(SCALP_WINDOW)
+        if high is None:
+            return False
+        return self.closes[-1] <= high * (1 - SCALP_DIP)
+
+    def _exit_reason(self, close):
+        """Name the exit that fires at this close, or None to hold.
+
+        Both legs share the same exit shape -- stop-loss, take-profit,
+        trailing stop -- with the swing leg's bands wider, and the scalp
+        leg additionally capped by a max hold so it turns over fast.
+        """
+        if self.entry is None:
+            return None
+        if self.tier == "swing":
+            stop, take, arm, trail = SWING_SL, SWING_TP, SWING_ARM, SWING_TRAIL
+        else:
+            stop, take, arm, trail = SCALP_SL, SCALP_TP, SCALP_ARM, SCALP_TRAIL
+        if close <= self.entry * (1 - stop):
+            return "stop-loss"
+        if close >= self.entry * (1 + take):
+            return "take-profit"
+        if (
+            self.peak is not None
+            and self.peak >= self.entry * (1 + arm)
+            and close <= self.peak * (1 - trail)
+        ):
+            return "trailing-stop"
+        if self.tier == "scalp" and self.bars_held >= SCALP_MAX_HOLD:
+            return "max-hold"
+        return None
 
     def on_batch(self, state, batch):
-        # Fold in this batch's fills first: they decide what state we are in.
-        for fill in batch.get("fills", []):
-            if fill.get("status") != "filled":
-                continue
-            cid = fill.get("client_id")
-            if cid in self.churn_sell_ids:
-                self.churn_sell_ids.discard(cid)
-                self.sell_fill_price = int(fill["price"])
-                self.sell_bar = self.scored_bar(state)
-            elif cid in self.churn_buy_ids:
-                self.churn_buy_ids.discard(cid)
-                self.pairs_done += 1
-                self.last_churn_bar = self.scored_bar(state)
-
-        close = state.close(SYMBOL)
-        if close is None:
+        """Answer one batch: record the bar, then buy, sell, or hold."""
+        close_raw = state.close(SYMBOL)
+        if close_raw is None:
             return []
-        idx = self.scored_bar(state)
-        if state.warming_up or idx < 0:
-            return []
+        close = close_raw / PRICE_SCALE
         self.closes.append(close)
-
-        equity = state.equity
-        if equity > self.peak_equity:
-            self.peak_equity = equity
-
-        # 1. Anchor: all cash in on the first scored bar.
-        if idx == 0:
-            if state.cash > 0:
-                return [{
-                    "side": "buy",
-                    "client_id": state.client_id(),
-                    "symbol": SYMBOL,
-                    "notional_quote_units": state.cash,
-                    "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                }]
+        if state.warming_up:
             return []
 
-        # 2. CutLoss: flatten everything past a 4% drawdown from the peak.
-        if not self.stopped:
-            if (self.peak_equity - equity) * 10000 > STOP_BPS * self.peak_equity:
-                self.stopped = True
-                holding = state.positions.get(SYMBOL)
-                if holding is not None and holding.qty > 0:
-                    return [{
-                        "side": "sell",
-                        "client_id": state.client_id(),
-                        "symbol": SYMBOL,
-                        "qty": holding.qty,
-                        "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                    }]
-                return []
-        if self.stopped:
-            return []
+        # Dip-event bookkeeping runs every bar, holding or flat.
+        in_dip = self._in_dip()
+        if not in_dip:
+            self.event_active = False
+            self.attempts = 0
+        elif not self.event_active:
+            self.event_active = True
+            self.attempts = 0
 
-        # 3. Pace: fourteen small sell->buy pairs before bar 220.
-        if self.pairs_done >= PAIRS_TARGET or idx >= PACE_END_BAR:
-            return []
         holding = state.positions.get(SYMBOL)
-        qty = holding.qty if holding is not None else 0
-        if qty <= 0:
+        if holding is not None and holding.qty > 0:
+            if not self.in_position:
+                # Just filled: the effective price paid, fees included,
+                # is cost / qty (cost in quote units, qty in qty units).
+                self.entry = holding.cost * 100.0 / holding.qty
+                self.peak = self.entry
+                self.tier = self.pending_tier or "scalp"
+                self.bars_held = 0
+                self.in_position = True
+            self.bars_held += 1
+            if close > self.peak:
+                self.peak = close
+            # A swing signal overrides a scalp position: sell the scalp
+            # now; the swing buy is decided on the next bar, if the
+            # signal is still true there.
+            if (
+                self.tier == "scalp"
+                and self._swing_signal()
+                and state.seq < NO_BUY_AFTER
+            ):
+                return self._sell(holding.qty)
+            reason = self._exit_reason(close)
+            if reason is None and state.seq >= FLATTEN_BAR and close < self.entry:
+                reason = "late-flatten"
+            if reason is not None:
+                return self._sell(holding.qty)
             return []
-        pos_value = state.value(SYMBOL, qty, close)
 
-        # A churn sell has filled and we hold its cash: buy it back.
-        if state.cash >= CHURN_CASH_MIN:
-            dip_hit = (
-                self.sell_fill_price > 0
-                and (self.sell_fill_price - close) * 10000
-                >= DIP_BPS * self.sell_fill_price
-            )
-            timed_out = idx - self.sell_bar >= BUYBACK_EVERY_BARS
-            if dip_hit or timed_out:
-                amount = min(state.cash, equity - pos_value)
-                if amount >= MIN_NOTIONAL:
-                    cid = state.client_id()
-                    self.churn_buy_ids.add(cid)
-                    return [{
-                        "side": "buy",
-                        "client_id": cid,
-                        "symbol": SYMBOL,
-                        "notional_quote_units": int(amount),
-                        "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                    }]
+        # Flat: clear position state, then look for an entry.
+        self.in_position = False
+        self.tier = None
+        self.entry = None
+        self.peak = None
+        self.bars_held = 0
+        self.pending_tier = None
+        if state.seq >= NO_BUY_AFTER or self.attempts >= MAX_ATTEMPTS:
             return []
-
-        # Fully invested: sell one chunk on a rip, or on the pacing clock.
-        lo = idx - TRAIL_BARS if idx >= TRAIL_BARS else 0
-        trail_low = min(self.closes[lo:])
-        rip_hit = (close - trail_low) * 10000 >= RIP_BPS * trail_low
-        paced = idx - self.last_churn_bar >= SELL_EVERY_BARS
-        if (rip_hit or paced) and pos_value > CHUNK:
-            sell_qty = qty_for_usd(CHUNK, close)
-            sell_qty = min(sell_qty, qty)
-            if state.value(SYMBOL, sell_qty, close) >= MIN_NOTIONAL:
-                cid = state.client_id()
-                self.churn_sell_ids.add(cid)
-                return [{
-                    "side": "sell",
-                    "client_id": cid,
+        if self._swing_signal():
+            self.pending_tier = "swing"
+            self.attempts += 1
+            return [
+                {
+                    "side": "buy",
                     "symbol": SYMBOL,
-                    "qty": sell_qty,
+                    "notional_quote_units": int(state.cash),
                     "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                }]
+                }
+            ]
+        if self._scalp_signal():
+            amount = min(SCALP_SIZE, int(state.cash))
+            if amount >= 100 * QUOTE_PER_USDC:
+                self.pending_tier = "scalp"
+                self.attempts += 1
+                return [
+                    {
+                        "side": "buy",
+                        "symbol": SYMBOL,
+                        "notional_quote_units": amount,
+                        "max_slippage_bps": MAX_SLIPPAGE_BPS,
+                    }
+                ]
         return []
+
+    def _sell(self, qty):
+        """Sell the whole position in one order."""
+        return [
+            {
+                "side": "sell",
+                "symbol": SYMBOL,
+                "qty": int(qty),
+                "max_slippage_bps": MAX_SLIPPAGE_BPS,
+            }
+        ]
 
 
 def main():
-    bot = Bot()
-    makefun_bars.run(bot.on_batch, on_hello=bot.on_hello)
+    bot = CutLossBot()
+    makefun_bars.run(bot.on_batch)
 
 
 if __name__ == "__main__":
